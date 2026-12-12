@@ -1,0 +1,9 @@
+Metric,SQL (PostgreSQL),Python (Pandas),Power BI (DAX),Parity Status,Abs Variance
+Total Valid Revenue,59283619.32,59283619.32,59283619.32,100% Exact Parity,0.00
+Valid Order Count,9933,9933,9933,100% Exact Parity,0
+Delivered Order Count,9312,9312,9312,100% Exact Parity,0
+Processing Order Count,621,621,621,100% Exact Parity,0
+Active Customer Count,1991,1991,1991,100% Exact Parity,0
+Active SKU Count,150,150,150,100% Exact Parity,0
+Average Order Value (AOV),5968.35,5968.35,5968.35,100% Exact Parity,0.00
+Gross Margin %,53.97%,53.97%,53.97%,100% Exact Parity,0.00%

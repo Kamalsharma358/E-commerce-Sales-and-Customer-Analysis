@@ -1,0 +1,150 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+      PYTHONUTF8: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r requirements.txt flake8
+      - name: Lint with flake8
+        run: flake8 python/ run_pipeline.py app/ --max-line-length=120 --ignore=E501,W503,E302,E303,E305,E401,E402,E226,E231,E241,E251,E221,E127,E128,E272,E701,E702,E704,W292,W504,F401,E741
+      - name: Generate data
+        run: python data/raw/generate_data.py
+      - name: Run pipeline
+        run: python run_pipeline.py
+      - name: Run evaluation-depth analyses (churn calibration, forecast backtest)
+        run: |
+          python scripts/churn_calibration.py
+          python scripts/forecast_backtest.py
+          python scripts/forecast_validation_v2.py
+          python python/operations/order_health_analysis.py
+          python python/experiments/ab_test.py
+      - name: Run pricing & AI-eval modules
+        run: |
+          python python/pricing/elasticity.py
+          python python/pricing/winback.py
+          python evals/run_eval.py --min-accuracy 0.90
+          python scripts/forecast_challenger.py
+          python scripts/inject_pricing_dashboard.py
+      - name: Validate dashboard JavaScript syntax
+        run: |
+          python - <<'PY'
+          import re, pathlib, subprocess, tempfile, os, sys
+          html = pathlib.Path("dashboard/dashboard.html").read_text(errors="ignore")
+          scripts = re.findall(r'<script(?![^>]*src=)[^>]*>(.*?)</script>', html, re.S)
+          assert scripts, "No inline script blocks found"
+          for i, s in enumerate(scripts):
+              with tempfile.NamedTemporaryFile(mode='w', suffix='.js', delete=False) as f:
+                  f.write(s)
+                  tmp = f.name
+              r = subprocess.run(['node', '--check', tmp], capture_output=True, text=True)
+              os.unlink(tmp)
+              if r.returncode != 0:
+                  print(f"Inline script block {i} has syntax errors:")
+                  print(r.stderr)
+                  sys.exit(1)
+          print(f"All {len(scripts)} inline script blocks passed node --check")
+          PY
+          node --check dashboard/decision_engine.js
+          node --check dashboard/revenue_pvm_data.js
+          echo "All dashboard JavaScript syntax valid"
+      - name: Initialize Backend Database Schema
+        run: python -c "from app.db.session import init_db; init_db()"
+      - name: API smoke test (import + health endpoint with SQLite)
+        run: |
+          python - <<'PY'
+          import os
+          os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///./data/ecommerce.db")
+          os.environ.setdefault("SYNC_DATABASE_URL", "sqlite:///./data/ecommerce.db")
+          os.environ.setdefault("SECRET_KEY", "test-secret-key-for-ci")
+          from app.main import app
+          from httpx import ASGITransport, AsyncClient
+          import asyncio
+          async def test_health():
+              transport = ASGITransport(app=app)
+              async with AsyncClient(transport=transport, base_url="http://test") as ac:
+                  resp = await ac.get("/health")
+                  assert resp.status_code == 200, f"health failed: {resp.text}"
+                  data = resp.json()
+                  assert data["status"] == "ok"
+                  assert data["service"] == "Commerce Intelligence API"
+                  assert data["database"] == "connected"
+                  print(f"API health OK: {data}")
+          asyncio.run(test_health())
+          PY
+      - name: Run test suite (Data Quality, Econometrics, and API Integration)
+        run: |
+          set +e
+          python -m pytest tests/ -v > pytest.log 2>&1
+          status=$?
+          tail -n 40 pytest.log
+          if [ $status -ne 0 ]; then
+            # Surface failures as check-run annotations so they are visible without log access.
+            grep -E "^(FAILED|ERROR)" pytest.log | head -n 8 | while IFS= read -r line; do
+              echo "::error title=pytest::$(printf '%s' "$line" | cut -c1-900)"
+            done
+            if ! grep -qE "^(FAILED|ERROR)" pytest.log; then
+              echo "::error title=pytest collection error::$(grep -iE 'error' pytest.log | tail -n 1 | cut -c1-900)"
+            fi
+          fi
+          exit $status
+
+  # SQL and pandas implement the same business rules on purpose. This job
+  # proves the two agree on a real PostgreSQL server, not on a mock.
+  sql-parity:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ecom
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: ecom
+      PYTHONUTF8: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Install parity dependencies
+        run: pip install pandas==2.2.3 psycopg2-binary
+      - name: Create schema
+        run: psql -v ON_ERROR_STOP=1 -f sql/01_database_schema.sql
+      - name: Load CSVs in foreign-key order
+        run: |
+          psql -v ON_ERROR_STOP=1 -c "\copy customers   FROM 'data/raw/customers.csv'   CSV HEADER"
+          psql -v ON_ERROR_STOP=1 -c "\copy products    FROM 'data/raw/products.csv'    CSV HEADER"
+          psql -v ON_ERROR_STOP=1 -c "\copy orders      FROM 'data/raw/orders.csv'      CSV HEADER"
+          psql -v ON_ERROR_STOP=1 -c "\copy order_items FROM 'data/raw/order_items.csv' CSV HEADER"
+      - name: Run every analysis script
+        run: |
+          for f in sql/0[2-9]_*.sql sql/1[0-2]_*.sql; do
+            echo "--- $f"
+            psql -v ON_ERROR_STOP=1 -f "$f" > /dev/null
+          done
+      - name: Compare SQL and pandas at 0.01 INR
+        run: python scripts/sql_python_parity.py
